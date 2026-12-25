@@ -18,17 +18,23 @@ import (
 	"testing"
 
 	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	networking "istio.io/api/networking/v1alpha3"
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
 	v3 "istio.io/istio/pilot/pkg/xds/v3"
 	"istio.io/istio/pilot/test/xds"
+	"istio.io/istio/pilot/test/xdstest"
 	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/schema/gvk"
 	"istio.io/istio/pkg/config/schema/kind"
+	"istio.io/istio/pkg/kube/kclient/clienttest"
 	"istio.io/istio/pkg/slices"
 	"istio.io/istio/pkg/test"
+	"istio.io/istio/pkg/test/util/assert"
 	"istio.io/istio/pkg/util/sets"
 )
 
@@ -160,4 +166,85 @@ func TestDeltaRDS(t *testing.T) {
 		ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.ServiceEntry, Name: "svc-0", Namespace: "default"}),
 	})
 	ads.ExpectNoResponse()
+}
+
+// A Sidecar may import a service without the ExternalName service that points to it. The routes of the imported service
+// match the alias anyway, so they must be sent again once the alias is deleted or points elsewhere.
+func TestRDSExternalNameUpdate(t *testing.T) {
+	const alias = "alias.alias.svc.cluster.local"
+	service := func(name string, port int32) *corev1.Service {
+		return &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: name},
+			Spec: corev1.ServiceSpec{
+				Type:  corev1.ServiceTypeClusterIP,
+				Ports: []corev1.ServicePort{{Name: "http", Port: port}},
+			},
+		}
+	}
+	externalName := func(target string) *corev1.Service {
+		return &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "alias", Namespace: "alias"},
+			Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: target},
+		}
+	}
+	listeners := []struct {
+		name   string
+		egress *networking.IstioEgressListener
+	}{
+		{
+			name: "port scoped",
+			egress: &networking.IstioEgressListener{
+				Port:  &networking.SidecarPort{Number: 80, Protocol: "HTTP", Name: "http"},
+				Hosts: []string{"*/*"},
+			},
+		},
+		{
+			name:   "namespace scoped",
+			egress: &networking.IstioEgressListener{Hosts: []string{"backend/*"}},
+		},
+	}
+	updates := []struct {
+		name  string
+		apply func(services clienttest.TestWriter[*corev1.Service])
+	}{
+		{
+			name: "deleted",
+			apply: func(services clienttest.TestWriter[*corev1.Service]) {
+				services.Delete("alias", "alias")
+			},
+		},
+		{
+			name: "repointed",
+			apply: func(services clienttest.TestWriter[*corev1.Service]) {
+				services.Update(externalName("other.other.svc.cluster.local"))
+			},
+		},
+	}
+	for _, l := range listeners {
+		for _, u := range updates {
+			t.Run(l.name+"/"+u.name, func(t *testing.T) {
+				s := xds.NewFakeDiscoveryServer(t, xds.FakeOptions{
+					KubernetesObjects: []runtime.Object{
+						service("backend", 80),
+						service("other", 8080),
+						externalName("backend.backend.svc.cluster.local"),
+					},
+					Configs: []config.Config{{
+						Meta: config.Meta{GroupVersionKind: gvk.Sidecar, Name: "sidecar", Namespace: "client"},
+						Spec: &networking.Sidecar{Egress: []*networking.IstioEgressListener{l.egress}},
+					}},
+				})
+				ads := s.ConnectADS().WithType(v3.RouteType).WithID("sidecar~10.9.9.9~client.client~client.svc.cluster.local")
+				hasAlias := func(resp *discovery.DiscoveryResponse) bool {
+					_, f := xdstest.ExtractVirtualHosts(xdstest.UnmarshalRouteConfiguration(t, resp.Resources)[0])[alias]
+					return f
+				}
+				resp := ads.RequestResponseAck(t, &discovery.DiscoveryRequest{ResourceNames: []string{"80"}})
+				assert.Equal(t, hasAlias(resp), true)
+
+				u.apply(clienttest.NewWriter[*corev1.Service](t, s.KubeClient()))
+				assert.Equal(t, hasAlias(ads.ExpectResponse(t)), false)
+			})
+		}
+	}
 }

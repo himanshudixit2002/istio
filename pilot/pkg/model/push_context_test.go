@@ -4883,6 +4883,141 @@ func TestResolveServiceAliases(t *testing.T) {
 	}
 }
 
+// An alias update must also mark the concrete services the alias resolves to, both before and after the update.
+func TestAliasUpdateMarksConcreteServices(t *testing.T) {
+	service := func(name host.Name, namespace string) *Service {
+		return &Service{Hostname: name, Attributes: ServiceAttributes{Namespace: namespace}}
+	}
+	alias := func(name host.Name, externalName string) *Service {
+		return &Service{
+			Hostname:   name,
+			Resolution: Alias,
+			Attributes: ServiceAttributes{Namespace: "alias", K8sAttributes: K8sAttributes{ExternalName: externalName}},
+		}
+	}
+	key := func(namespace, name string) ConfigKey {
+		return ConfigKey{Kind: kind.ServiceEntry, Name: name, Namespace: namespace}
+	}
+	one, two := service("one", "ns"), service("two", "ns")
+	tests := []struct {
+		name    string
+		old     []*Service
+		current []*Service
+		updated ConfigKey
+		// want holds the keys that are marked in addition to updated
+		want []ConfigKey
+	}{
+		{
+			name:    "created",
+			old:     []*Service{one, two},
+			current: []*Service{one, two, alias("a", "one")},
+			updated: key("alias", "a"),
+			want:    []ConfigKey{key("ns", "one")},
+		},
+		{
+			name:    "deleted",
+			old:     []*Service{one, two, alias("a", "one")},
+			current: []*Service{one, two},
+			updated: key("alias", "a"),
+			want:    []ConfigKey{key("ns", "one")},
+		},
+		{
+			name:    "deleted with another alias left",
+			old:     []*Service{one, two, alias("a", "one"), alias("b", "one"), alias("c", "two")},
+			current: []*Service{one, two, alias("b", "one"), alias("c", "two")},
+			updated: key("alias", "a"),
+			want:    []ConfigKey{key("ns", "one")},
+		},
+		{
+			name:    "deleted with target in several namespaces",
+			old:     []*Service{one, service("one", "ns2"), alias("a", "one")},
+			current: []*Service{one, service("one", "ns2")},
+			updated: key("alias", "a"),
+			want:    []ConfigKey{key("ns", "one"), key("ns2", "one")},
+		},
+		{
+			name:    "repointed",
+			old:     []*Service{one, two, alias("a", "one")},
+			current: []*Service{one, two, alias("a", "two")},
+			updated: key("alias", "a"),
+			want:    []ConfigKey{key("ns", "one"), key("ns", "two")},
+		},
+		{
+			name:    "repointed to unknown host",
+			old:     []*Service{one, two, alias("a", "one")},
+			current: []*Service{one, two, alias("a", "example.com")},
+			updated: key("alias", "a"),
+			want:    []ConfigKey{key("ns", "one")},
+		},
+		{
+			name:    "alias becomes concrete",
+			old:     []*Service{one, two, alias("a", "one")},
+			current: []*Service{one, two, service("a", "alias")},
+			updated: key("alias", "a"),
+			want:    []ConfigKey{key("ns", "one")},
+		},
+		{
+			name:    "middle of chain deleted",
+			old:     []*Service{one, two, alias("a", "b"), alias("b", "one")},
+			current: []*Service{one, two, alias("a", "b")},
+			updated: key("alias", "b"),
+			want:    []ConfigKey{key("ns", "one")},
+		},
+		{
+			name:    "middle of chain repointed",
+			old:     []*Service{one, two, alias("a", "b"), alias("b", "one")},
+			current: []*Service{one, two, alias("a", "b"), alias("b", "two")},
+			updated: key("alias", "b"),
+			want:    []ConfigKey{key("ns", "one"), key("ns", "two")},
+		},
+		{
+			name:    "chain becomes a loop",
+			old:     []*Service{one, two, alias("a", "b"), alias("b", "one")},
+			current: []*Service{one, two, alias("a", "b"), alias("b", "a")},
+			updated: key("alias", "b"),
+			want:    []ConfigKey{key("ns", "one")},
+		},
+		{
+			name:    "deletion seen first by an unrelated push",
+			old:     []*Service{one, two, alias("a", "one")},
+			current: []*Service{one, two},
+			updated: key("ns", "two"),
+			want:    []ConfigKey{key("ns", "one")},
+		},
+		{
+			name:    "unrelated service updated",
+			old:     []*Service{one, two, alias("a", "one")},
+			current: []*Service{one, two, alias("a", "one")},
+			updated: key("ns", "two"),
+		},
+	}
+
+	stop := test.NewStop(t)
+	store := NewFakeStore()
+	discovery := &localServiceDiscovery{}
+	env := NewEnvironment()
+	env.ConfigStore = store
+	env.ServiceDiscovery = discovery
+	env.Watcher = meshwatcher.NewTestWatcher(mesh.DefaultMeshConfig())
+	env.Init()
+	env.VirtualServiceController = NewVirtualServiceController(store, VSControllerOptions{}, env.Watcher)
+	go store.Run(stop)
+	go env.VirtualServiceController.Run(stop)
+	kube.WaitForCacheSync("test", stop, store.HasSynced, env.VirtualServiceController.HasSynced)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			discovery.services = tt.old
+			old := NewPushContext()
+			old.InitContext(env, nil, nil)
+
+			discovery.services = tt.current
+			req := &PushRequest{ConfigsUpdated: sets.New(tt.updated)}
+			NewPushContext().InitContext(env, old, req)
+			assert.Equal(t, req.ConfigsUpdated, sets.New(append(tt.want, tt.updated)...))
+		})
+	}
+}
+
 func TestKubernetesGatewayParent(t *testing.T) {
 	tests := []struct {
 		name        string

@@ -1,0 +1,10 @@
+apiVersion: release-notes/v2
+kind: bug-fix
+area: traffic-management
+issue:
+  - 63594
+releaseNotes:
+  - |
+    **Fixed** an issue where deleting an `ExternalName` Service, or pointing it to another target, could leave its hostname in
+    the routes of the old target. This affected sidecars that can see the target but not the `ExternalName` Service itself,
+    for example because of a `Sidecar` resource.

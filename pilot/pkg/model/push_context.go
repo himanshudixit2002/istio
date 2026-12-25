@@ -1586,6 +1586,7 @@ func (ps *PushContext) updateContext(
 	if servicesChanged {
 		// Services have changed. initialize service registry
 		ps.initServiceRegistry(env, pushReq.ConfigsUpdated)
+		ps.markRemovedAliases(oldPushContext, pushReq.ConfigsUpdated)
 	} else {
 		// make sure we copy over things that would be generated in initServiceRegistry
 		ps.ServiceIndex = oldPushContext.ServiceIndex
@@ -1889,6 +1890,26 @@ func resolveServiceAliases(allServices []*Service, configsUpdated sets.Set[Confi
 			ss := s.ShallowCopy()
 			ss.Attributes.Aliases = aliases
 			allServices[i] = ss
+		}
+	}
+}
+
+// markRemovedAliases marks concrete services that lost an alias since the old push context as updated, so that proxies
+// drop it. resolveServiceAliases only covers the services that updated aliases resolve to now. This compares the push
+// contexts instead of looking up aliases in configsUpdated, since a push for another service can see the removal first.
+func (ps *PushContext) markRemovedAliases(oldPushContext *PushContext, configsUpdated sets.Set[ConfigKey]) {
+	for hostname, byNamespace := range oldPushContext.ServiceIndex.HostnameAndNamespace {
+		for namespace, old := range byNamespace {
+			if len(old.Attributes.Aliases) == 0 {
+				continue
+			}
+			// If the concrete service itself is gone, it has its own update.
+			current := ps.ServiceIndex.HostnameAndNamespace[hostname][namespace]
+			if current != nil && slices.ContainsFunc(old.Attributes.Aliases, func(alias NamespacedHostname) bool {
+				return !slices.Contains(current.Attributes.Aliases, alias)
+			}) {
+				configsUpdated.Insert(ConfigKey{Kind: kind.ServiceEntry, Name: hostname.String(), Namespace: namespace})
+			}
 		}
 	}
 }
